@@ -1,0 +1,7 @@
+.env
+__pycache__/
+*.pyc
+output/
+.mcp.json
+.claude/
+.playwright-mcp/

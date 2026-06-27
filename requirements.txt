@@ -1,0 +1,8 @@
+playwright>=1.44.0
+google-genai>=2.10.0
+pillow>=10.0.0
+fastmcp>=2.0.0
+exa-py>=1.0.0
+google-api-python-client>=2.0.0
+pymongo[srv]>=4.6.0
+voyageai>=0.2.0

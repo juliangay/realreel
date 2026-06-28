@@ -1,15 +1,18 @@
 import asyncio
+import json
 import logging
 import time
 from pathlib import Path
 from icp import ICP, ResonanceProfile, ReferenceItem
 from mining import mine_references
 from resonance import extract_resonance_profile
-from pipeline import capture_product, generate_cards, generate_broll, generate_music
+from pipeline import capture_product, generate_cards, generate_broll, generate_music, generate_voiceover
 from profiles import get_profiles, RenderProfile
 from compose import compose_final
 from critic import critique_video, CritiqueResult
 from memory import MemoryStore
+
+OUTPUT_DIR = Path("output")
 
 logger = logging.getLogger(__name__)
 
@@ -27,41 +30,88 @@ async def run_loop(job_id: str, jobs: dict) -> None:
         profile_names = job["profiles"]
         max_iterations = job.get("max_iterations", 3)
         auth_state_path = job.get("auth_state_path")
+        reuse_from = job.get("reuse_capture_from")
         profiles = get_profiles(profile_names)
 
         memory = MemoryStore()
 
-        # === Phase 1: Reference Mining ===
-        job["status"] = "Mining"
-        _log(job, "Starting reference mining...")
+        if reuse_from:
+            # === Reuse capture, resonance from a previous job ===
+            _log(job, f"Reusing capture from job {reuse_from}")
 
-        references = await asyncio.to_thread(mine_references, icp)
-        _log(job, f"Mined {len(references)} references")
+            # Find the capture video
+            reuse_video_dir = OUTPUT_DIR / "raw_screencasts" / reuse_from
+            videos = list(reuse_video_dir.glob("*.webm"))
+            if not videos:
+                raise FileNotFoundError(f"No capture found for job {reuse_from}")
+            capture_path = videos[0]
+            _log(job, f"Reusing capture: {capture_path}")
 
-        # Store references in memory
-        await asyncio.to_thread(memory.store_references, icp.name, references)
+            # Load brand signals if available
+            brand_path = OUTPUT_DIR / "assets" / reuse_from / "brand.json"
+            if brand_path.exists():
+                brand_signals = json.loads(brand_path.read_text())
+                _log(job, f"Reusing brand signals: colors={brand_signals.get('colors', [])[:4]}")
+            else:
+                brand_signals = {}
+                _log(job, "No brand signals found from previous job")
 
-        # === Phase 2: Pattern Extraction ===
-        _log(job, "Extracting resonance profile...")
+            # Copy hero screenshot for Veo reference
+            src_hero = OUTPUT_DIR / "assets" / reuse_from / "hero.png"
+            dst_hero = OUTPUT_DIR / "assets" / job_id / "hero.png"
+            dst_hero.parent.mkdir(parents=True, exist_ok=True)
+            if src_hero.exists():
+                import shutil
+                shutil.copy2(src_hero, dst_hero)
 
-        # Check memory for existing profile
-        existing_profile = await asyncio.to_thread(memory.get_latest_resonance, icp.name)
-        if existing_profile:
-            _log(job, "Found existing resonance profile in memory, merging...")
+            # Still need resonance — run mining + extraction
+            job["status"] = "Mining"
+            _log(job, "Starting reference mining...")
+            references = await asyncio.to_thread(mine_references, icp)
+            _log(job, f"Mined {len(references)} references")
+            await asyncio.to_thread(memory.store_references, icp.name, references)
 
-        resonance = await asyncio.to_thread(extract_resonance_profile, icp, references)
-        _log(job, f"Resonance profile: hooks={resonance.hook_archetypes}, "
-                   f"length={resonance.median_length_s}s, cadence={resonance.cut_cadence_s}s")
+            _log(job, "Extracting resonance profile...")
+            resonance = await asyncio.to_thread(extract_resonance_profile, icp, references)
+            _log(job, f"Resonance profile: hooks={resonance.hook_archetypes}, "
+                       f"length={resonance.median_length_s}s, cadence={resonance.cut_cadence_s}s")
+            await asyncio.to_thread(memory.store_resonance, icp.name, resonance)
+        else:
+            # === Full pipeline: mine, extract, capture ===
 
-        # Store resonance profile
-        await asyncio.to_thread(memory.store_resonance, icp.name, resonance)
+            # === Phase 1: Reference Mining ===
+            job["status"] = "Mining"
+            _log(job, "Starting reference mining...")
 
-        # === Phase 3: Generation ===
-        job["status"] = "Generating"
-        _log(job, "Capturing product walkthrough...")
+            references = await asyncio.to_thread(mine_references, icp)
+            _log(job, f"Mined {len(references)} references")
 
-        capture_path = await capture_product(url, prompt, job_id, auth_state_path=auth_state_path)
-        _log(job, f"Captured: {capture_path}")
+            # Store references in memory
+            await asyncio.to_thread(memory.store_references, icp.name, references)
+
+            # === Phase 2: Pattern Extraction ===
+            _log(job, "Extracting resonance profile...")
+
+            # Check memory for existing profile
+            existing_profile = await asyncio.to_thread(memory.get_latest_resonance, icp.name)
+            if existing_profile:
+                _log(job, "Found existing resonance profile in memory, merging...")
+
+            resonance = await asyncio.to_thread(extract_resonance_profile, icp, references)
+            _log(job, f"Resonance profile: hooks={resonance.hook_archetypes}, "
+                       f"length={resonance.median_length_s}s, cadence={resonance.cut_cadence_s}s")
+
+            # Store resonance profile
+            await asyncio.to_thread(memory.store_resonance, icp.name, resonance)
+
+            # === Phase 3: Generation ===
+            job["status"] = "Generating"
+            _log(job, "Capturing product walkthrough...")
+
+            capture_path, brand_signals = await capture_product(url, prompt, job_id, auth_state_path=auth_state_path)
+            _log(job, f"Captured: {capture_path}")
+            if brand_signals.get("colors"):
+                _log(job, f"Brand signals: colors={brand_signals['colors'][:4]}, fonts={brand_signals.get('fonts', [])[:2]}")
 
         # Generate assets in parallel (via to_thread since they're sync)
         _log(job, "Generating cards, B-roll, and music...")
@@ -70,19 +120,24 @@ async def run_loop(job_id: str, jobs: dict) -> None:
         card_tasks = []
         for profile in profiles:
             card_tasks.append(
-                asyncio.to_thread(generate_cards, icp, profile, resonance, job_id, prompt)
+                asyncio.to_thread(generate_cards, icp, profile, resonance, job_id, prompt,
+                                  brand_signals=brand_signals)
             )
 
         broll_task = asyncio.to_thread(
             generate_broll, icp, resonance, job_id, prompt,
-            profiles[0].aspect_ratio if profiles else "16:9"
+            profiles[0].aspect_ratio if profiles else "16:9",
+            brand_signals=brand_signals,
         )
         music_task = asyncio.to_thread(
             generate_music, resonance, int(resonance.median_length_s), job_id
         )
+        voiceover_task = asyncio.to_thread(
+            generate_voiceover, icp, resonance, job_id, prompt
+        )
 
         all_results = await asyncio.gather(
-            *card_tasks, broll_task, music_task,
+            *card_tasks, broll_task, music_task, voiceover_task,
             return_exceptions=True,
         )
 
@@ -106,6 +161,13 @@ async def run_loop(job_id: str, jobs: dict) -> None:
         if isinstance(music_result, Exception):
             _log(job, f"Music generation failed: {music_result}")
 
+        voiceover_result = all_results[len(profiles) + 2]
+        voiceover_path = voiceover_result if not isinstance(voiceover_result, Exception) else None
+        if isinstance(voiceover_result, Exception):
+            _log(job, f"Voiceover generation failed: {voiceover_result}")
+        elif voiceover_path:
+            _log(job, f"Voiceover generated: {voiceover_path}")
+
         # === Compose per profile ===
         _log(job, "Composing videos per profile...")
 
@@ -117,6 +179,7 @@ async def run_loop(job_id: str, jobs: dict) -> None:
                     cards=cards_per_profile.get(profile.name, {}),
                     broll_path=broll_path,
                     music_path=music_path,
+                    voiceover_path=voiceover_path,
                     profile=profile,
                     job_id=job_id,
                 )
@@ -196,21 +259,24 @@ async def run_loop(job_id: str, jobs: dict) -> None:
                         if component == "hook":
                             new_cards = await asyncio.to_thread(
                                 generate_cards, icp, profile, resonance,
-                                f"{job_id}_v{iteration}", prompt
+                                f"{job_id}_v{iteration}", prompt,
+                                brand_signals=brand_signals,
                             )
                             cards_per_profile[profile_name].update(new_cards)
                         elif component == "broll":
                             new_broll = await asyncio.to_thread(
                                 generate_broll, icp, resonance,
                                 f"{job_id}_v{iteration}", prompt,
-                                profile.aspect_ratio
+                                profile.aspect_ratio,
+                                brand_signals=brand_signals,
                             )
                             if new_broll:
                                 broll_path = new_broll
                         elif component == "cta":
                             new_cards = await asyncio.to_thread(
                                 generate_cards, icp, profile, resonance,
-                                f"{job_id}_v{iteration}", prompt
+                                f"{job_id}_v{iteration}", prompt,
+                                brand_signals=brand_signals,
                             )
                             if "cta" in new_cards:
                                 cards_per_profile[profile_name]["cta"] = new_cards["cta"]

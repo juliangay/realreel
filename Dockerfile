@@ -6,7 +6,7 @@ ENV PYTHONUNBUFFERED=1 \
 WORKDIR /app
 
 RUN apt-get update && apt-get install -y \
-    ffmpeg fonts-inter fonts-noto-color-emoji \
+    ffmpeg fonts-inter fonts-noto-color-emoji libcairo2-dev \
     && rm -rf /var/lib/apt/lists/*
 
 COPY requirements.txt .

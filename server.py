@@ -155,6 +155,7 @@ async def launch_video_generation(
     profiles: list[str] | None = None,
     max_iterations: int = 3,
     auth_session: str | None = None,
+    reuse_capture_from: str | None = None,
 ) -> str:
     """Launch an ICP-optimizing video generation job.
 
@@ -167,6 +168,7 @@ async def launch_video_generation(
                   Options: social_vertical, feed_portrait, square, landscape, youtube
         max_iterations: Max self-critique iterations (default 3)
         auth_session: Session ID from create_auth_session for authenticated walkthroughs
+        reuse_capture_from: Job ID to reuse the screen capture from (skips re-recording)
 
     Returns:
         job_id for monitoring
@@ -191,6 +193,7 @@ async def launch_video_generation(
         "profiles": profiles,
         "max_iterations": max_iterations,
         "auth_state_path": auth_state_path,
+        "reuse_capture_from": reuse_capture_from,
         "status": "Queued",
         "created_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "logs": [],
@@ -208,6 +211,46 @@ async def launch_video_generation(
 
     logger.info(f"Launched job {job_id} for {url}")
     return job_id
+
+
+@mcp.tool()
+async def regenerate_video(
+    source_job_id: str,
+    feedback: str | None = None,
+    profiles: list[str] | None = None,
+    max_iterations: int = 3,
+) -> str:
+    """Generate a new variation of a previous video, reusing the same screen
+    capture, ICP, and prompt. Regenerates B-roll, cards, music, and recomposes.
+
+    Args:
+        source_job_id: Job ID to base the new variation on
+        feedback: Human feedback to guide the regeneration (e.g. "make the hook
+                  punchier", "use warmer colors in the B-roll", "faster pacing")
+        profiles: Override render profiles (default: same as source job)
+        max_iterations: Max self-critique iterations (default 3)
+
+    Returns:
+        New job_id for monitoring
+    """
+    if source_job_id not in JOBS:
+        return f"Error: job '{source_job_id}' not found"
+
+    source = JOBS[source_job_id]
+
+    # Append feedback to the prompt so generators and critic account for it
+    prompt = source["prompt"]
+    if feedback:
+        prompt = f"{prompt}\n\nHuman feedback on previous version: {feedback}"
+
+    return await launch_video_generation(
+        url=source["url"],
+        video_prompt=prompt,
+        icp=source["icp"],
+        profiles=profiles or source["profiles"],
+        max_iterations=max_iterations,
+        reuse_capture_from=source.get("reuse_capture_from") or source_job_id,
+    )
 
 
 @mcp.tool()

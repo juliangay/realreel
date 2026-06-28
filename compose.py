@@ -192,8 +192,9 @@ async def mix_audio(video_path: Path, music_path: Path, output_path: Path,
 
 async def compose_final(capture_path: Path, cards: dict[str, Path],
                         broll_path: Path | None, music_path: Path | None,
-                        profile: RenderProfile, job_id: str) -> Path:
-    """Full composition pipeline for one profile: cards + capture + CTA, with optional B-roll and music."""
+                        profile: RenderProfile, job_id: str,
+                        voiceover_path: Path | None = None) -> Path:
+    """Full composition pipeline for one profile: cards + capture + CTA, with optional B-roll, voiceover, and music."""
     work_dir = Path("output/assets") / job_id / profile.name
     work_dir.mkdir(parents=True, exist_ok=True)
 
@@ -203,40 +204,56 @@ async def compose_final(capture_path: Path, cards: dict[str, Path],
     segments = []
     seg_idx = 0
 
-    # 1. Hook card (if available) — 2s
+    # Structure follows social demo best practices:
+    # Hook (0-2s) → Product capture (by second 3) → B-roll transition → CTA
+    # Product must be visible by second 3 — no long intros.
+
+    # 1. Hook card — 2s max (pain/outcome, not logo intro)
     if "hook" in cards:
         hook_seg = work_dir / f"seg_{seg_idx:02d}_hook.mp4"
         await image_to_video(cards["hook"], hook_seg, profile, duration_s=2.0)
         segments.append(hook_seg)
         seg_idx += 1
 
-    # 2. B-roll transition (if available) — first 3s
-    if broll_path and broll_path.exists():
-        broll_seg = work_dir / f"seg_{seg_idx:02d}_broll.mp4"
-        await normalize_segment(broll_path, broll_seg, profile)
-        # Trim to 3s
-        trimmed = work_dir / f"seg_{seg_idx:02d}_broll_trim.mp4"
-        trim_cmd = [
-            "ffmpeg", "-y", "-i", str(broll_seg), "-t", "3",
-            "-c", "copy", str(trimmed)
-        ]
-        proc = await asyncio.create_subprocess_exec(
-            *trim_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
-        )
-        await proc.communicate()
-        if proc.returncode == 0:
-            segments.append(trimmed)
-        else:
-            segments.append(broll_seg)
-        seg_idx += 1
-
-    # 3. Product capture (main content) — with device frame overlay
+    # 2. Product capture (main content) — show the product immediately after hook
     capture_seg = work_dir / f"seg_{seg_idx:02d}_capture.mp4"
     await overlay_device_frame(capture_path, capture_seg, profile)
     segments.append(capture_seg)
     seg_idx += 1
 
-    # 4. CTA end card (if available) — 3s
+    # 3. B-roll transition (if available) — after the product demo, strip its audio
+    if broll_path and broll_path.exists():
+        broll_seg = work_dir / f"seg_{seg_idx:02d}_broll.mp4"
+        await normalize_segment(broll_path, broll_seg, profile)
+        # Trim to 3s and strip audio (we use our own voiceover + music)
+        trimmed = work_dir / f"seg_{seg_idx:02d}_broll_trim.mp4"
+        trim_cmd = [
+            "ffmpeg", "-y", "-i", str(broll_seg), "-t", "3",
+            "-an", "-c:v", "copy", str(trimmed)
+        ]
+        proc = await asyncio.create_subprocess_exec(
+            *trim_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+        )
+        await proc.communicate()
+        # Re-add silent audio so concat works
+        if proc.returncode == 0:
+            silent = work_dir / f"seg_{seg_idx:02d}_broll_silent.mp4"
+            silent_cmd = [
+                "ffmpeg", "-y", "-i", str(trimmed),
+                "-f", "lavfi", "-i", "anullsrc=r=44100:cl=stereo",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "128k",
+                "-shortest", str(silent)
+            ]
+            proc2 = await asyncio.create_subprocess_exec(
+                *silent_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            await proc2.communicate()
+            segments.append(silent if proc2.returncode == 0 else trimmed)
+        else:
+            segments.append(broll_seg)
+        seg_idx += 1
+
+    # 4. CTA end card — 3s (engagement-based, not just a URL)
     if "cta" in cards:
         cta_seg = work_dir / f"seg_{seg_idx:02d}_cta.mp4"
         await image_to_video(cards["cta"], cta_seg, profile, duration_s=3.0)
@@ -246,8 +263,49 @@ async def compose_final(capture_path: Path, cards: dict[str, Path],
     composed = final_dir / f"{job_id}.mp4"
     await concat_segments(segments, composed, profile)
 
-    # Mix music if available and profile expects sound
-    if music_path and music_path.exists():
+    # Mix audio: voiceover (primary) + music (background)
+    if voiceover_path and voiceover_path.exists():
+        if music_path and music_path.exists():
+            # Mix voiceover + music together, then overlay on video
+            with_audio = final_dir / f"{job_id}_audio.mp4"
+            mix_cmd = [
+                "ffmpeg", "-y",
+                "-i", str(composed),
+                "-i", str(voiceover_path),
+                "-i", str(music_path),
+                "-filter_complex",
+                "[1:a]aresample=44100[vo];"
+                "[2:a]volume=0.2,aresample=44100[mu];"
+                "[vo][mu]amix=inputs=2:duration=longest[a]",
+                "-map", "0:v", "-map", "[a]",
+                "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
+                "-shortest",
+                str(with_audio),
+            ]
+            proc = await asyncio.create_subprocess_exec(
+                *mix_cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE
+            )
+            _, stderr = await proc.communicate()
+            if proc.returncode == 0:
+                composed.unlink(missing_ok=True)
+                with_audio.rename(composed)
+            else:
+                logger.warning(f"Voiceover+music mix failed: {stderr.decode()[-300:]}")
+                # Fall back to voiceover only
+                result = await mix_audio(composed, voiceover_path,
+                                         final_dir / f"{job_id}_vo.mp4", music_volume=1.0)
+                if result != composed:
+                    composed.unlink(missing_ok=True)
+                    result.rename(composed)
+        else:
+            # Voiceover only, no music
+            with_vo = final_dir / f"{job_id}_vo.mp4"
+            result = await mix_audio(composed, voiceover_path, with_vo, music_volume=1.0)
+            if result != composed:
+                composed.unlink(missing_ok=True)
+                result.rename(composed)
+    elif music_path and music_path.exists():
+        # Music only, no voiceover
         with_music = final_dir / f"{job_id}_music.mp4"
         result = await mix_audio(composed, music_path, with_music)
         if result != composed:

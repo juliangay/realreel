@@ -12,23 +12,35 @@ logger = logging.getLogger(__name__)
 OUTPUT_DIR = Path("output")
 
 
-async def _ai_walkthrough(page, prompt: str, max_steps: int = 12) -> list[dict]:
-    """Use Gemini to visually navigate the product based on the video prompt.
+async def _ai_walkthrough(page, prompt: str, job_id: str, max_steps: int = 12) -> list[dict]:
+    """Drive the browser and capture key screenshots at each step.
 
-    Takes screenshots, asks Gemini what to do next, executes the action.
-    Returns a timeline of actions with timestamps and coordinates for editing.
+    Instead of recording video, takes a screenshot before and after each
+    action. Returns a list of shots with their screenshots, descriptions,
+    and focus coordinates for Veo animation.
     """
     import base64
 
     client = genai.Client()
     history = []
-    timeline = []
+    shots = []
     repeat_count = 0
     last_desc = ""
-    start_time = time.time()
+
+    shots_dir = OUTPUT_DIR / "assets" / job_id / "shots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+
+    # Capture the initial state
+    screenshot = await page.screenshot()
+    init_path = shots_dir / "shot_000.png"
+    init_path.write_bytes(screenshot)
+    shots.append({
+        "path": str(init_path),
+        "description": "Initial view — starting state",
+        "action": "initial",
+    })
 
     for step in range(max_steps):
-        # Take screenshot
         screenshot = await page.screenshot()
         b64 = base64.b64encode(screenshot).decode()
 
@@ -42,10 +54,10 @@ async def _ai_walkthrough(page, prompt: str, max_steps: int = 12) -> list[dict]:
             )
 
         action_prompt = (
-            f"You are driving a browser to record a product demo video. "
+            f"You are driving a browser to capture key screens for a product demo video. "
             f"The goal: {prompt}\n\n"
             f"Step {step + 1}/{max_steps}. "
-            f"{'Here is what you have done so far: ' + '; '.join(history) + '. ' if history else ''}"
+            f"{'Done so far: ' + '; '.join(history) + '. ' if history else ''}"
             f"Look at the current screenshot and decide the SINGLE next action.{stuck_hint}\n\n"
             f"Respond with EXACTLY one JSON object (no markdown, no explanation):\n"
             f'{{"action": "click", "x": 640, "y": 360, "description": "what you are clicking"}}\n'
@@ -64,7 +76,6 @@ async def _ai_walkthrough(page, prompt: str, max_steps: int = 12) -> list[dict]:
                 ],
             )
 
-            # Parse the action
             import re
             text = response.text.strip()
             json_match = re.search(r'\{[^}]+\}', text)
@@ -88,195 +99,295 @@ async def _ai_walkthrough(page, prompt: str, max_steps: int = 12) -> list[dict]:
         last_desc = desc
 
         history.append(desc)
-        ts = time.time() - start_time
         logger.info(f"AI walkthrough step {step + 1}: {act} — {desc}")
 
         if act == "done":
-            timeline.append({"t": ts, "action": "done", "description": desc})
             break
         elif act == "click":
             x, y = action.get("x", 640), action.get("y", 360)
-            timeline.append({"t": ts, "action": "click", "x": x, "y": y, "description": desc})
             await page.mouse.move(x, y)
             await page.wait_for_timeout(500)
             await page.mouse.click(x, y)
             await page.wait_for_timeout(2000)
         elif act == "type":
             txt = action.get("text", "")
-            timeline.append({"t": ts, "action": "type", "text": txt, "description": desc})
             await page.keyboard.type(txt, delay=80)
             await page.wait_for_timeout(1500)
         elif act == "scroll":
             direction = action.get("direction", "down")
-            timeline.append({"t": ts, "action": "scroll", "direction": direction, "description": desc})
             delta = 400 if direction == "down" else -400
             await page.evaluate(f"window.scrollBy(0, {delta})")
             await page.wait_for_timeout(1500)
         elif act == "wait":
             seconds = min(action.get("seconds", 2), 5)
-            timeline.append({"t": ts, "action": "wait", "seconds": seconds, "description": desc})
             await page.wait_for_timeout(int(seconds * 1000))
 
-    return timeline
+        # Capture the result of this action
+        post_screenshot = await page.screenshot()
+        shot_path = shots_dir / f"shot_{step + 1:03d}.png"
+        shot_path.write_bytes(post_screenshot)
+
+        shot = {"path": str(shot_path), "description": desc, "action": act}
+        if act == "click":
+            shot["focus_x"] = action.get("x", 640)
+            shot["focus_y"] = action.get("y", 360)
+
+            # Create a zoomed crop around the click area for visual interest
+            try:
+                from PIL import Image as PILImage
+                full_img = PILImage.open(shot_path)
+                fw, fh = full_img.size
+                cx, cy = shot["focus_x"], shot["focus_y"]
+                # Crop a 2x zoomed region centered on the click
+                crop_w, crop_h = fw // 2, fh // 2
+                left = max(0, min(cx - crop_w // 2, fw - crop_w))
+                top = max(0, min(cy - crop_h // 2, fh - crop_h))
+                cropped = full_img.crop((left, top, left + crop_w, top + crop_h))
+                cropped = cropped.resize((fw, fh), PILImage.LANCZOS)
+                zoom_path = shots_dir / f"shot_{step + 1:03d}_zoom.png"
+                cropped.save(zoom_path, "PNG")
+                shots.append({
+                    "path": str(zoom_path),
+                    "description": f"Zoomed into: {desc}",
+                    "action": "zoom",
+                    "focus_x": fw // 2,
+                    "focus_y": fh // 2,
+                })
+            except Exception as e:
+                logger.warning(f"Zoom crop failed: {e}")
+
+        shots.append(shot)
+
+    # Ensure minimum 3 shots — if we have fewer, take additional screenshots
+    # scrolling to show more of the page
+    if len(shots) < 3:
+        logger.info(f"Only {len(shots)} shots, adding more via scrolling")
+        # Re-open browser to grab more screenshots if needed
+        # (page is already closed, so use existing shots and duplicate with zooms)
+        from PIL import Image as PILImage
+        for i, existing in enumerate(list(shots)):
+            if len(shots) >= 5:
+                break
+            try:
+                img = PILImage.open(existing["path"])
+                fw, fh = img.size
+                # Create a zoom into center of each existing shot
+                crop_w, crop_h = fw // 2, fh // 2
+                cropped = img.crop((fw // 4, fh // 4, fw // 4 + crop_w, fh // 4 + crop_h))
+                cropped = cropped.resize((fw, fh), PILImage.LANCZOS)
+                zoom_path = shots_dir / f"shot_extra_zoom_{i:03d}.png"
+                cropped.save(zoom_path, "PNG")
+                shots.append({
+                    "path": str(zoom_path),
+                    "description": f"Detail view: {existing['description']}",
+                    "action": "zoom",
+                })
+            except Exception:
+                pass
+
+    logger.info(f"Total shots for animation: {len(shots)}")
+    return shots
 
 
-async def _edit_screencast(
-    raw_path: Path,
-    timeline: list[dict],
-    job_id: str,
-    viewport_w: int = 1280,
-    viewport_h: int = 720,
-) -> Path:
-    """Edit a raw screencast using the action timeline.
+def _select_best_shots(shots: list[dict], max_shots: int = 5) -> list[dict]:
+    """Select the most visually distinct and interesting shots to animate.
 
-    - Cuts out dead time between actions (keeps 0.5s before, 2s after each action)
-    - Adds smooth zoom into click/type coordinates
-    - Concatenates segments in order
-
-    Returns path to the edited video.
+    Deduplicates near-identical screenshots and picks a good mix of
+    full views and zoomed details. Always includes the first and last shot.
     """
+    if len(shots) <= max_shots:
+        return shots
+
+    from PIL import Image
+    import hashlib
+
+    # Score each shot for visual uniqueness by comparing file sizes
+    # (crude but fast proxy for visual difference)
+    selected = []
+    seen_hashes = set()
+
+    # Always include the first shot (initial view)
+    selected.append(shots[0])
+
+    for shot in shots[1:]:
+        path = Path(shot["path"])
+        if not path.exists():
+            continue
+
+        # Quick hash of downsampled image to detect near-duplicates
+        try:
+            img = Image.open(path).resize((64, 36))
+            pixel_hash = hashlib.md5(img.tobytes()).hexdigest()[:8]
+            if pixel_hash in seen_hashes:
+                continue
+            seen_hashes.add(pixel_hash)
+        except Exception:
+            pass
+
+        selected.append(shot)
+
+    # If still too many, prioritize: initial, zooms, clicks, then others
+    if len(selected) > max_shots:
+        prioritized = [selected[0]]  # initial
+        zooms = [s for s in selected[1:] if s.get("action") == "zoom"]
+        clicks = [s for s in selected[1:] if s.get("action") == "click"]
+        others = [s for s in selected[1:] if s.get("action") not in ("zoom", "click")]
+
+        # Interleave: click → zoom → click → zoom...
+        remaining = max_shots - 1
+        for group in [clicks, zooms, others]:
+            for s in group:
+                if remaining <= 0:
+                    break
+                if s not in prioritized:
+                    prioritized.append(s)
+                    remaining -= 1
+        selected = prioritized
+
+    logger.info(f"Selected {len(selected)} shots from {len(shots)} for animation")
+    return selected
+
+
+def _animate_screenshots(
+    shots: list[dict],
+    job_id: str,
+    aspect_ratio: str = "16:9",
+) -> list[Path]:
+    """Animate the best screenshots using Veo 3 image-to-video.
+
+    Selects 4-6 key shots, animates each with Veo, returns clip paths.
+    """
+    from google.genai import types
+
+    # Select only the best shots to animate
+    shots = _select_best_shots(shots, max_shots=5)
+
+    client = genai.Client()
+    clips_dir = OUTPUT_DIR / "assets" / job_id / "clips"
+    clips_dir.mkdir(parents=True, exist_ok=True)
+
+    clips = []
+
+    for i, shot in enumerate(shots):
+        shot_path = Path(shot["path"])
+        if not shot_path.exists():
+            continue
+
+        desc = shot.get("description", "UI interaction")
+        act = shot.get("action", "")
+
+        # Vary the animation style based on shot type
+        if act == "zoom":
+            motion = "Slow, smooth push-in to highlight the key UI element."
+        elif act == "click":
+            motion = "Smooth zoom into the clicked area."
+        elif act == "initial":
+            motion = "Dramatic zoom-in from wide view to focus on the main UI. Cinematic reveal."
+        else:
+            motion = "Gentle parallax motion or slow pan across the screen."
+
+        prompt = (
+            f"Animate this screenshot with subtle camera motion only. "
+            f"Motion: {motion} "
+            f"CRITICAL: Do NOT add, change, or hallucinate any text. "
+            f"Do NOT add watermarks, labels, or overlays. "
+            f"Preserve the UI EXACTLY as shown — only add camera motion. "
+            f"No speech, no sound. Duration: 3-5 seconds."
+        )
+
+        image_ref = types.Image(
+            image_bytes=shot_path.read_bytes(),
+            mime_type="image/png",
+        )
+
+        try:
+            op = client.models.generate_videos(
+                model="veo-3.0-generate-001",
+                prompt=prompt,
+                image=image_ref,
+                config={"aspect_ratio": aspect_ratio},
+            )
+
+            # Poll for completion
+            for attempt in range(60):
+                if op.done:
+                    break
+                time.sleep(10 + (attempt % 3))
+                try:
+                    op = client.operations.get(op)
+                except Exception as e:
+                    logger.warning(f"Veo poll error (shot {i}, attempt {attempt}): {e}")
+
+            if op.done and op.response and op.response.generated_videos:
+                video_data = client.files.download(
+                    file=op.response.generated_videos[0].video
+                )
+                clip_path = clips_dir / f"clip_{i:03d}.mp4"
+                clip_path.write_bytes(video_data)
+                clips.append(clip_path)
+                logger.info(f"Animated shot {i}: {desc}")
+            else:
+                logger.warning(f"Veo animation timed out for shot {i}")
+        except Exception as e:
+            logger.warning(f"Veo animation failed for shot {i}: {e}")
+
+        # Rate limit between requests
+        if i < len(shots) - 1:
+            time.sleep(5)
+
+    return clips
+
+
+def _stitch_clips(
+    clips: list[Path],
+    job_id: str,
+) -> Path:
+    """Concatenate animated clips into a single capture video using FFmpeg."""
     import subprocess
 
-    if not timeline:
-        return raw_path
+    stitch_dir = OUTPUT_DIR / "assets" / job_id
+    stitch_dir.mkdir(parents=True, exist_ok=True)
 
-    edit_dir = OUTPUT_DIR / "edited" / job_id
-    edit_dir.mkdir(parents=True, exist_ok=True)
+    if len(clips) == 1:
+        return clips[0]
 
-    # Get video duration
-    probe = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-show_entries", "format=duration",
-         "-of", "csv=p=0", str(raw_path)],
-        capture_output=True, text=True,
-    )
-    try:
-        total_duration = float(probe.stdout.strip())
-    except (ValueError, AttributeError):
-        logger.warning("Could not probe video duration, skipping edit")
-        return raw_path
+    concat_list = stitch_dir / "clips_concat.txt"
+    concat_list.write_text("\n".join(f"file '{c.resolve()}'" for c in clips))
 
-    # Build segments: for each action, keep a window around it
-    PRE_ACTION = 0.5   # seconds before action to include
-    POST_ACTION = 2.5  # seconds after action to include
-    ZOOM_SCALE = 1.6   # zoom factor for click regions
-
-    segments = []
-    for i, event in enumerate(timeline):
-        if event["action"] == "done":
-            continue
-
-        start = max(0, event["t"] - PRE_ACTION)
-        end = min(total_duration, event["t"] + POST_ACTION)
-
-        # Merge with next event if they're close together
-        if i + 1 < len(timeline) and timeline[i + 1]["t"] - event["t"] < POST_ACTION + 1:
-            end = min(total_duration, timeline[i + 1]["t"] + POST_ACTION)
-
-        # Skip if this overlaps with previous segment
-        if segments and start < segments[-1]["end"]:
-            segments[-1]["end"] = max(segments[-1]["end"], end)
-            # Keep zoom info from the more interesting action
-            if event["action"] == "click":
-                segments[-1]["zoom_x"] = event.get("x")
-                segments[-1]["zoom_y"] = event.get("y")
-            continue
-
-        seg = {"start": start, "end": end, "action": event["action"]}
-        if event["action"] == "click":
-            seg["zoom_x"] = event.get("x")
-            seg["zoom_y"] = event.get("y")
-        elif event["action"] == "type":
-            seg["zoom_x"] = viewport_w // 2
-            seg["zoom_y"] = viewport_h // 2
-        segments.append(seg)
-
-    if not segments:
-        return raw_path
-
-    # Generate each segment with FFmpeg
-    seg_files = []
-    for i, seg in enumerate(segments):
-        seg_path = edit_dir / f"seg_{i:03d}.mp4"
-        duration = seg["end"] - seg["start"]
-
-        if seg.get("zoom_x") is not None:
-            # Zoom into the action point
-            zx = seg["zoom_x"] / viewport_w
-            zy = seg["zoom_y"] / viewport_h
-            # Calculate crop region centered on the action point
-            crop_w = viewport_w / ZOOM_SCALE
-            crop_h = viewport_h / ZOOM_SCALE
-            # Clamp crop origin so it stays in bounds
-            cx = max(0, min(zx * viewport_w - crop_w / 2, viewport_w - crop_w))
-            cy = max(0, min(zy * viewport_h - crop_h / 2, viewport_h - crop_h))
-
-            # First half: zoom in, second half: zoomed
-            filter_str = (
-                f"crop={int(crop_w)}:{int(crop_h)}:{int(cx)}:{int(cy)},"
-                f"scale={viewport_w}:{viewport_h}:flags=lanczos"
-            )
-        else:
-            filter_str = f"scale={viewport_w}:{viewport_h}:flags=lanczos"
-
-        cmd = [
-            "ffmpeg", "-y",
-            "-ss", f"{seg['start']:.2f}",
-            "-t", f"{duration:.2f}",
-            "-i", str(raw_path),
-            "-vf", filter_str,
-            "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-            "-an",
-            str(seg_path),
-        ]
-        result = subprocess.run(cmd, capture_output=True, text=True)
-        if result.returncode == 0 and seg_path.exists():
-            seg_files.append(seg_path)
-        else:
-            logger.warning(f"Segment {i} failed: {result.stderr[:200]}")
-
-    if not seg_files:
-        return raw_path
-
-    # Concatenate segments
-    concat_list = edit_dir / "concat.txt"
-    concat_list.write_text("\n".join(f"file '{f.name}'" for f in seg_files))
-
-    edited_path = edit_dir / "edited.mp4"
+    stitched = stitch_dir / "capture_stitched.mp4"
     cmd = [
         "ffmpeg", "-y",
         "-f", "concat", "-safe", "0",
         "-i", str(concat_list),
         "-c:v", "libx264", "-preset", "fast", "-crf", "23",
-        str(edited_path),
+        "-an",
+        str(stitched),
     ]
     result = subprocess.run(cmd, capture_output=True, text=True)
     if result.returncode != 0:
-        logger.warning(f"Concat failed: {result.stderr[:200]}")
-        return raw_path
+        logger.warning(f"Clip stitch failed: {result.stderr[:200]}")
+        return clips[0]
 
-    logger.info(f"Edited screencast: {len(seg_files)} segments, {edited_path}")
-    return edited_path
+    logger.info(f"Stitched {len(clips)} clips into {stitched}")
+    return stitched
 
 
 async def capture_product(url: str, prompt: str, job_id: str, auth_state_path: str | None = None) -> Path:
-    """Drive browser to capture product walkthrough.
-    Uses Playwright for capture. Gemini Computer Use for driving is optional.
-    Returns path to the recorded .webm file.
+    """Drive browser and capture key screenshots, then animate with Veo.
+
+    Instead of recording a live video, takes screenshots at key workflow
+    moments and uses Veo image-to-video to create smooth animated clips.
+    Returns path to the stitched capture video.
 
     Args:
         auth_state_path: Path to Playwright storage state JSON for authenticated sessions.
     """
     from playwright.async_api import async_playwright
 
-    video_dir = OUTPUT_DIR / "raw_screencasts" / job_id
-    video_dir.mkdir(parents=True, exist_ok=True)
-
     async with async_playwright() as p:
         browser = await p.chromium.launch(headless=True)
         context = await browser.new_context(
             viewport={"width": 1280, "height": 720},
-            record_video_dir=str(video_dir),
-            record_video_size={"width": 1280, "height": 720},
             storage_state=auth_state_path,
         )
         page = await context.new_page()
@@ -463,40 +574,53 @@ async def capture_product(url: str, prompt: str, job_id: str, auth_state_path: s
         brand_path = asset_dir / "brand.json"
         brand_path.write_text(json.dumps(brand_signals))
 
-        # AI-driven walkthrough: Gemini looks at screenshots and decides actions
-        timeline = []
+        # AI-driven walkthrough: capture key screenshots at each step
+        shots = []
         try:
-            timeline = await _ai_walkthrough(page, prompt)
+            shots = await _ai_walkthrough(page, prompt, job_id)
         except Exception as e:
-            logger.warning(f"AI walkthrough failed, falling back to scroll: {e}")
-            for i in range(3):
-                await page.evaluate(f"window.scrollBy(0, 360)")
-                await page.wait_for_timeout(2000)
+            logger.warning(f"AI walkthrough failed, capturing fallback screenshots: {e}")
+            # Fallback: take a few screenshots while scrolling
+            shots_dir = asset_dir / "shots"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            for i in range(4):
+                ss = await page.screenshot()
+                sp = shots_dir / f"shot_fallback_{i:03d}.png"
+                sp.write_bytes(ss)
+                shots.append({"path": str(sp), "description": f"Page scroll {i+1}", "action": "scroll"})
+                await page.evaluate("window.scrollBy(0, 360)")
+                await page.wait_for_timeout(1500)
 
-        await page.wait_for_timeout(2000)
-
-        # Close context to flush video
         await context.close()
         await browser.close()
 
-    # Find the recorded video file
-    videos = list(video_dir.glob("*.webm"))
-    if not videos:
-        raise FileNotFoundError(f"No video recorded in {video_dir}")
-    raw_path = videos[0]
+    # Save shots metadata
+    shots_meta_path = asset_dir / "shots.json"
+    shots_meta_path.write_text(json.dumps(shots))
+    logger.info(f"Captured {len(shots)} screenshots")
 
-    # Save timeline for reuse
-    timeline_path = asset_dir / "timeline.json"
-    timeline_path.write_text(json.dumps(timeline))
-
-    # Edit the screencast: cut dead time, add zooms
-    if timeline:
-        edited_path = await _edit_screencast(raw_path, timeline, job_id)
-        logger.info(f"Edited screencast: {edited_path}")
+    # Animate screenshots with Veo → short animated clips
+    if shots:
+        clips = await asyncio.to_thread(
+            _animate_screenshots, shots, job_id,
+        )
+        if clips:
+            capture_path = await asyncio.to_thread(_stitch_clips, clips, job_id)
+            logger.info(f"Animated capture: {len(clips)} clips → {capture_path}")
+        else:
+            # Fallback: convert first screenshot to a still video
+            capture_path = asset_dir / "capture_still.mp4"
+            import subprocess
+            first_shot = Path(shots[0]["path"])
+            subprocess.run([
+                "ffmpeg", "-y", "-loop", "1", "-i", str(first_shot),
+                "-t", "5", "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                "-vf", "fps=30", str(capture_path),
+            ], capture_output=True)
     else:
-        edited_path = raw_path
+        raise FileNotFoundError("No screenshots captured")
 
-    return edited_path, brand_signals
+    return capture_path, brand_signals
 
 
 def _parse_rgb(css_color: str) -> tuple[int, int, int]:
@@ -852,7 +976,7 @@ def generate_broll(
 
     try:
         op = client.models.generate_videos(
-            model="veo-3.1-generate-preview",
+            model="veo-3.0-generate-001",
             prompt=prompt,
             image=image_ref,
             config={"aspect_ratio": aspect_ratio},
@@ -906,12 +1030,15 @@ def generate_music(
                 f"INSTRUMENTAL ONLY — absolutely NO vocals, NO singing, NO speech, NO humming."
             ),
         )
-        if response.candidates and response.candidates[0].content.parts:
+        if (response.candidates
+                and response.candidates[0].content
+                and response.candidates[0].content.parts):
             for part in response.candidates[0].content.parts:
                 if hasattr(part, "inline_data") and part.inline_data:
                     music_path = asset_dir / "music.mp3"
                     music_path.write_bytes(part.inline_data.data)
                     return music_path
+        logger.warning("Lyria returned no audio content")
     except Exception as e:
         logger.warning(
             f"Lyria music generation failed (expected if not available): {e}"

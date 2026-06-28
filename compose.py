@@ -253,10 +253,10 @@ async def compose_final(capture_path: Path, cards: dict[str, Path],
             segments.append(broll_seg)
         seg_idx += 1
 
-    # 4. CTA end card — 3s (engagement-based, not just a URL)
+    # 4. CTA end card — 5s (engagement-based, gives voiceover room to finish)
     if "cta" in cards:
         cta_seg = work_dir / f"seg_{seg_idx:02d}_cta.mp4"
-        await image_to_video(cards["cta"], cta_seg, profile, duration_s=3.0)
+        await image_to_video(cards["cta"], cta_seg, profile, duration_s=5.0)
         segments.append(cta_seg)
 
     # Concat all segments
@@ -264,6 +264,7 @@ async def compose_final(capture_path: Path, cards: dict[str, Path],
     await concat_segments(segments, composed, profile)
 
     # Mix audio: voiceover (primary) + music (background)
+    # Pad voiceover with 1.5s silence at the end so it doesn't get cut off
     if voiceover_path and voiceover_path.exists():
         if music_path and music_path.exists():
             # Mix voiceover + music together, then overlay on video
@@ -274,9 +275,12 @@ async def compose_final(capture_path: Path, cards: dict[str, Path],
                 "-i", str(voiceover_path),
                 "-i", str(music_path),
                 "-filter_complex",
-                "[1:a]aresample=44100[vo];"
-                "[2:a]volume=0.2,aresample=44100[mu];"
-                "[vo][mu]amix=inputs=2:duration=longest[a]",
+                # Pad voiceover with silence so it doesn't cut short,
+                # loop music to fill the full video duration,
+                # use video duration (longest) as the master
+                "[1:a]aresample=44100,apad=whole_dur=0[vo];"
+                "[2:a]volume=0.2,aresample=44100,aloop=loop=-1:size=2e+09[mu];"
+                "[vo][mu]amix=inputs=2:duration=longest:normalize=0[a]",
                 "-map", "0:v", "-map", "[a]",
                 "-c:v", "copy", "-c:a", "aac", "-b:a", "192k",
                 "-shortest",

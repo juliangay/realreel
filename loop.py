@@ -39,12 +39,23 @@ async def run_loop(job_id: str, jobs: dict) -> None:
             # === Reuse capture, resonance from a previous job ===
             _log(job, f"Reusing capture from job {reuse_from}")
 
-            # Find the capture video
-            reuse_video_dir = OUTPUT_DIR / "raw_screencasts" / reuse_from
-            videos = list(reuse_video_dir.glob("*.webm"))
-            if not videos:
-                raise FileNotFoundError(f"No capture found for job {reuse_from}")
-            capture_path = videos[0]
+            # Find the capture video — check for stitched clips first, then raw screencasts
+            reuse_assets = OUTPUT_DIR / "assets" / reuse_from
+            stitched = reuse_assets / "capture_stitched.mp4"
+            if stitched.exists():
+                capture_path = stitched
+            else:
+                reuse_video_dir = OUTPUT_DIR / "raw_screencasts" / reuse_from
+                videos = list(reuse_video_dir.glob("*.webm")) + list(reuse_video_dir.glob("*.mp4"))
+                if not videos:
+                    # Check edited dir
+                    edited = OUTPUT_DIR / "edited" / reuse_from / "edited.mp4"
+                    if edited.exists():
+                        capture_path = edited
+                    else:
+                        raise FileNotFoundError(f"No capture found for job {reuse_from}")
+                else:
+                    capture_path = videos[0]
             _log(job, f"Reusing capture: {capture_path}")
 
             # Load brand signals if available
